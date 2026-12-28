@@ -30,6 +30,27 @@ class Client:
         raise ValueError('Agent ended before replying')
 
 
+# --- OpenSHA patch: slim stored agent tool payloads -------------------------------
+# The raw ACP update (rawOutput/content) can hold megabytes per tool call (base64
+# screenshots, full command stdout), and OWUI persisted it twice (provider_data +
+# result), which made agent chats grow to tens of MB. The approval flow only checks
+# provider_data presence + status (utils/tool_approval.py), so keep identity fields only.
+def _slim_tool_payload(update: dict) -> dict:
+    return {k: v for k, v in update.items() if k not in ('rawOutput', 'content')}
+
+
+def _cap_tool_result(result, limit: int = 262144):
+    if isinstance(result, str):
+        return result if len(result) <= limit else result[:limit] + f'\n…[truncated {len(result) - limit} chars]'
+    if isinstance(result, list):
+        per = max(limit // max(len(result), 1), 4096)
+        return [_cap_tool_result(x, per) for x in result]
+    if isinstance(result, dict):
+        return {k: _cap_tool_result(v, limit) for k, v in result.items()}
+    return result
+# --- end OpenSHA patch ------------------------------------------------------------
+
+
 def answer_value(value):
     if isinstance(value, dict):
         return value.get('text', '') if value.get('type') == 'other' else value.get('label', '')
@@ -141,8 +162,8 @@ async def run(transport, output, prompt, images, options, *, auth_method=None):
                     call_id,
                     tool.get('title') or tool.get('kind', 'agent_tool'),
                     tool.get('rawInput') or {},
-                    provider_data=tool.copy(),
-                    result=tool.get('rawOutput', tool.get('content', [])),
+                    provider_data=_slim_tool_payload(tool) or None,  # OpenSHA patch: no raw payload
+                    result=_cap_tool_result(tool.get('rawOutput', tool.get('content', []))),  # OpenSHA patch: capped
                     done=tool.get('status') in {'completed', 'failed'},
                 )
             elif kind == 'plan':

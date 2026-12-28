@@ -367,17 +367,11 @@ async def stop_run(redis, run_id: str):
     if not task:
         return {'status': False, 'message': f'Run with ID {run_id} not found.'}
 
-    task.cancel()  # Request task cancellation
-    try:
-        await task  # Wait for the task to handle the cancellation
-    except asyncio.CancelledError:
-        # Run successfully canceled
-        return {'status': True, 'message': f'Run {run_id} successfully stopped.'}
-
-    if task.cancelled() or task.done():
-        return {'status': True, 'message': f'Run {run_id} successfully cancelled.'}
-
-    return {'status': True, 'message': f'Cancellation requested for {run_id}.'}
+    # OpenSHA patch: don't wait for the task to unwind inside the request — for an agent
+    # subprocess that can take many seconds and stalls every other request on the single
+    # process. Cancellation is best-effort; the done callback (cleanup_run) still fires.
+    task.cancel()
+    return {'status': True, 'message': f'Run {run_id} stop requested.'}
 
 
 async def stop_item_runs(redis: Redis, item_id: str):

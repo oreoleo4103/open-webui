@@ -197,6 +197,17 @@ async def chat_response(chat, tags=None, db=None) -> ChatResponse:
     return (await chat_responses([chat], tags=tags, db=db))[0]
 
 
+async def light_chat_response(chat, db=None) -> ChatResponse:
+    """OpenSHA patch: mutation responses carry no history/messages — on big chats that body
+    alone is tens of MB and stalls the single process. OpenSHA's clients ignore the body;
+    socket events (MESSAGE_DELETED, CHAT_UPDATED, chat:messages) carry the changes."""
+    resp = await chat_response(chat, db=db)
+    if resp.chat:
+        resp.chat.pop('history', None)
+        resp.chat.pop('messages', None)
+    return resp
+
+
 async def shared_chat_response(chat, user=None, db=None):
     from open_webui.models.users import Users
 
@@ -1665,9 +1676,10 @@ async def update_chat_by_id(
                 )
                 or chat
             )
-        if chat is not None and 'history' not in chat.chat:
-            # Clients replace their chat with this response, so it carries the messages too.
-            chat = await Chats.get_chat_by_id(id) or chat
+        # OpenSHA patch: don't load the full history just for the response body (tens of MB
+        # on big chats); OpenSHA's clients ignore it and get changes over the socket.
+        if chat is not None and 'history' in chat.chat:
+            chat.chat = {k: v for k, v in chat.chat.items() if k not in ('history', 'messages')}
 
         await publish_event(
             request,
@@ -1831,7 +1843,7 @@ async def update_chat_message_by_id(
         subject_id=message_id,
         data={'chat_id': id, 'content_preview': (form_data.content or '')[:300]},
     )
-    return await chat_response(await Chats.get_chat_by_id(id) or chat, db=db)
+    return await light_chat_response(await Chats.get_chat_by_id(id) or chat, db=db)  # OpenSHA patch: no history
 
 
 @router.delete('/{id}/messages/{message_id}', response_model=ChatResponse | None)
@@ -1870,7 +1882,7 @@ async def delete_chat_message_by_id(
         subject_id=message_id,
         data={'chat_id': id},
     )
-    return await chat_response(chat, db=db)
+    return await light_chat_response(chat, db=db)  # OpenSHA patch: no history
 
 
 # Send Chat Message Event By Id
