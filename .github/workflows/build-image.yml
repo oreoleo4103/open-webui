@@ -7,6 +7,10 @@ on:
     branches: [opensha]
   workflow_dispatch:
 
+concurrency:
+  group: opensha-image
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write
