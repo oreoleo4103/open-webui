@@ -23,26 +23,26 @@ The earlier `80278dc5b` ACP payload slimming, no-Redis cancel, and mutation-resp
 
 ## Measurements
 
-Before figures came from the live upstream v0.14.0 server on futro. After figures came from the exact green `ghcr.io/oreoleo4103/open-webui:opensha` image on an isolated loopback container with a consistent SQLite backup. The live host had other active work during some baseline samples, so the isolated timings are not a controlled A/B benchmark.
+Before and after figures below came from the live server on futro at `https://futro.tail36379c.ts.net:8444`, first on upstream v0.14.0 and then on the deployed `ghcr.io/oreoleo4103/open-webui:opensha` image. The host had other active work during some samples, so cached timings vary considerably. Isolated pre-deployment tests also used the exact image with a consistent SQLite backup.
 
 | Operation | Before | After |
 | --- | --- | --- |
-| Open 75,954,069-byte chat, default | 12.435 s; busier repeat 34.117 s | 3.701 s; identical byte count, six messages, and `currentId` |
-| Open same chat with `?light=1` | Not available | 1,017 B in 0.052 s; repeat 0.045 s |
-| `/api/models` | About 3.43 MB in 1.901–4.356 s | About 3.42 MB; 0.045 s cached |
-| `/api/models?light=1` | Not available | 633,865 B (81.5% smaller); 0.031 s cached |
-| Delete leaf from disposable 4 MiB history | 4,195,762 B in 1.479 s | 461 B in 0.100 s |
-| Cancel disposable active opencode run | 90 B in 0.216 s | 84 B in 0.131 s |
-| Update message on patched server | Not measured before | 449 B in 0.121 s, no history |
+| Open 75,954,069-byte chat, default | 12.435 s; busier repeat 34.117 s | 6.941 s; identical byte count, six messages, and `currentId` |
+| Open same chat with `?light=1` | Not available | 1,017 B in 0.150–0.408 s over five samples |
+| `/api/models` | About 3.43 MB in 1.901–4.356 s | About 3.42 MB in 1.583 s first; 0.561–1.708 s in cached samples |
+| `/api/models?light=1` | Not available | 633,865 B (81.5% smaller); 2.954 s first, 0.203–1.791 s in cached samples |
+| Delete leaf from disposable 4 MiB history | 4,195,762 B in 1.479 s | 459 B in 0.447 s |
+| Cancel disposable active opencode run | 90 B in 0.216 s | 84 B in 0.070 s |
 
 ## Verification
 
-- OpenSHA interface: 46/46 tests and TypeScript typecheck passed. Headless Chromium against the green image passed reply, saved-chat, and title checks (3/3).
-- Real opencode Cowork turn completed in Manual mode. Approval resolution returned 200; duplicate polls received the expected 409. Stored calls had no `rawOutput` or `content` in `provider_data`; the largest observed tool-result text was 81,501 characters, below the 256 KiB cap.
+- OpenSHA interface: 46/46 tests and TypeScript typecheck passed. Headless Chromium against the live fork passed reply, saved-chat, and title checks (3/3).
+- A live opencode Cowork file task completed end-to-end in Manual mode with approval resolution and readback. Duplicate polls received the expected 409. A separate isolated large-output turn completed with no `rawOutput` or `content` in `provider_data`; its largest tool-result text was 81,501 characters, below the 256 KiB cap. A live large-output turn hit its 240 s timeout.
+- The live agent catalog was transiently empty under load during testing; the final query returned 537 agent entries, and direct live Cowork execution passed.
 - Targeted deletion matched the old algorithm in 8,000 randomized graph comparisons. Middle-node branch assertions and large-output retention passed on SQLite.
 - Default large-chat shape remained compatible. Python `compileall` and `git diff --check` passed. Ruff still reports existing project findings; the new model-route complexity warning was removed by refactoring.
-- Image workflow run `52340944859` completed successfully and published the tested image.
+- The GHCR image workflow completed successfully and published the tested image.
 
-## Live deployment note
+## Live deployment
 
-Production futro was not restarted while this chat still had an active run; its upstream container and Tailscale configuration remain unchanged. The green image was pulled and the isolated container was documented in `~/System-Docs`. Switch the live compose image during a maintenance window, then repeat these measurements against `https://futro.tail36379c.ts.net:8444`.
+The fork is deployed on futro as `ghcr.io/oreoleo4103/open-webui:opensha`; the container is healthy and the Tailscale Serve configuration is unchanged. The deployment command backed up the data volume and compose file and includes health-check rollback. Temporary isolated test containers and database copies were removed.
