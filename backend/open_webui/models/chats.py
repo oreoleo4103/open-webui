@@ -1982,8 +1982,16 @@ class ChatTable:
                 if chat_item is None:
                     return None
                 model = ChatModel.model_validate(chat_item)
-                model.chat = self._without_history(self._clean_null_bytes(model.chat))
+                model.chat = self._without_history(self._clean_null_bytes(model.chat or {}))
                 return model
+        except Exception:
+            return None
+
+    async def get_chat_owner_by_id(self, id: str, db: AsyncSession | None = None) -> Row | None:
+        try:
+            async with get_async_db_context(db) as session:
+                result = await session.execute(select(Chat.user_id).filter_by(id=id))
+                return result.first()
         except Exception:
             return None
 

@@ -1784,7 +1784,7 @@ async def update_chat_message_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_metadata_by_id(id, db=db)
+    chat = await Chats.get_chat_owner_by_id(id, db=db)
 
     if not chat:
         raise HTTPException(
@@ -1857,7 +1857,7 @@ async def delete_chat_message_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_metadata_by_id(id, db=db)
+    chat = await Chats.get_chat_owner_by_id(id, db=db)
 
     if not chat:
         raise HTTPException(
