@@ -1412,38 +1412,104 @@ class ChatTable:
                 if chat_item is None:
                     return None
 
-                chat = {
-                    **(chat_item.chat or {}),
-                    'history': {
-                        'messages': await ChatMessages.get_messages_map_by_chat_id(id, db=session) or {},
-                        'currentId': chat_item.current_message_id,
-                    },
+                structure = await ChatMessages.get_message_structure_map_by_chat_id(id, db=session)
+                if not structure or message_id not in structure:
+                    return await self._delete_message_from_chat_by_id_and_message_id_legacy(
+                        id, message_id, session, chat_item
+                    )
+
+                target = structure[message_id]
+                parent_id = target.get('parentId')
+                child_ids = [child_id for child_id in target['childrenIds'] if child_id in structure]
+                grandchild_ids = [
+                    grandchild_id
+                    for child_id in child_ids
+                    for grandchild_id in structure[child_id]['childrenIds']
+                    if grandchild_id in structure
+                ]
+                changed_ids = list(
+                    dict.fromkeys(
+                        ([parent_id] if parent_id in structure else [])
+                        + [grandchild_id for grandchild_id in grandchild_ids if grandchild_id in structure]
+                    )
+                )
+                changed_messages = (
+                    await ChatMessages.get_messages_map_by_message_ids(id, changed_ids, db=session)
+                    if changed_ids
+                    else {}
+                )
+                if any(mid not in changed_messages for mid in changed_ids):
+                    return await self._delete_message_from_chat_by_id_and_message_id_legacy(
+                        id, message_id, session, chat_item
+                    )
+
+                deleted_ids = {message_id, *child_ids}
+                remaining = {
+                    mid: {**message, 'childrenIds': list(message['childrenIds'])}
+                    for mid, message in structure.items()
+                    if mid not in deleted_ids
                 }
-                self._repair_chat_current_id(chat)
+                if parent_id in remaining:
+                    parent_children = [
+                        child_id for child_id in remaining[parent_id]['childrenIds'] if child_id != message_id
+                    ] + grandchild_ids
+                    remaining[parent_id]['childrenIds'] = parent_children
+                    changed_messages[parent_id]['childrenIds'] = parent_children
+                for grandchild_id in grandchild_ids:
+                    if grandchild_id in remaining:
+                        remaining[grandchild_id]['parentId'] = parent_id
+                        changed_messages[grandchild_id]['parentId'] = parent_id
 
-                history = chat.get('history', {})
-                parent_id = ((history.get('messages') or {}).get(message_id) or {}).get('parentId')
-                deleted_ids = self.delete_message_from_history(history, message_id)
                 await ChatMessages.delete_message_ids_by_chat_id(id, deleted_ids, db=session)
-                if not deleted_ids:
-                    chat_item.current_message_id = self.get_current_message_id(chat)
+                for mid, message in changed_messages.items():
+                    await ChatMessages.upsert_message(
+                        mid, id, message.get('user_id') or chat_item.user_id, message, db=session
+                    )
 
-                    return ChatModel.model_validate(chat_item).model_copy(update={'chat': chat})
-
-                for mid, message in (history.get('messages') or {}).items():
-                    if message.get('parentId') == parent_id or mid == parent_id:
-                        await ChatMessages.upsert_message(
-                            mid, id, message.get('user_id') or chat_item.user_id, message, db=session
-                        )
-
-                chat_item.current_message_id = self.get_current_message_id(chat)
+                current_id = parent_id
+                child_ids = (
+                    [mid for mid, message in remaining.items() if message.get('parentId') is None]
+                    if current_id is None
+                    else remaining.get(current_id, {}).get('childrenIds', [])
+                )
+                visited_ids = set()
+                while child_ids and child_ids[-1] not in visited_ids:
+                    current_id = child_ids[-1]
+                    visited_ids.add(current_id)
+                    child_ids = remaining.get(current_id, {}).get('childrenIds', [])
+                chat_item.current_message_id = current_id if current_id in remaining else None
                 chat_item.updated_at = int(time.time())
-
-                updated_chat = ChatModel.model_validate(chat_item).model_copy(update={'chat': chat})
-
-            return updated_chat
+                return ChatModel.model_validate(chat_item)
         except Exception:
             return None
+
+    async def _delete_message_from_chat_by_id_and_message_id_legacy(
+        self, id: str, message_id: str, session: AsyncSession, chat_item: Chat
+    ) -> ChatModel | None:
+        chat = {
+            **(chat_item.chat or {}),
+            'history': {
+                'messages': await ChatMessages.get_messages_map_by_chat_id(id, db=session) or {},
+                'currentId': chat_item.current_message_id,
+            },
+        }
+        self._repair_chat_current_id(chat)
+        history = chat.get('history', {})
+        parent_id = ((history.get('messages') or {}).get(message_id) or {}).get('parentId')
+        deleted_ids = self.delete_message_from_history(history, message_id)
+        await ChatMessages.delete_message_ids_by_chat_id(id, deleted_ids, db=session)
+        if not deleted_ids:
+            chat_item.current_message_id = self.get_current_message_id(chat)
+            return ChatModel.model_validate(chat_item).model_copy(update={'chat': chat})
+
+        for mid, message in (history.get('messages') or {}).items():
+            if message.get('parentId') == parent_id or mid == parent_id:
+                await ChatMessages.upsert_message(
+                    mid, id, message.get('user_id') or chat_item.user_id, message, db=session
+                )
+        chat_item.current_message_id = self.get_current_message_id(chat)
+        chat_item.updated_at = int(time.time())
+        return ChatModel.model_validate(chat_item).model_copy(update={'chat': chat})
 
     async def add_message_status_to_chat_by_id_and_message_id(
         self, id: str, message_id: str, status: dict

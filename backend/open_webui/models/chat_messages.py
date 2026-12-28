@@ -547,6 +547,61 @@ class ChatMessageTable:
         prefix = f'{chat_id}-'
         return {row.id.removeprefix(prefix): {'parentId': row.parent_id, 'meta': row.meta} for row in rows}
 
+    async def get_message_structure_map_by_chat_id(
+        self, chat_id: str, db: Optional[AsyncSession] = None
+    ) -> Optional[dict]:
+        """Build the branch graph without reading message content or tool output."""
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChatMessage.id, ChatMessage.parent_id, ChatMessage.data, ChatMessage.created_at).filter_by(
+                    chat_id=chat_id
+                )
+            )
+            rows = result.all()
+
+        if not rows:
+            return None
+
+        prefix = f'{chat_id}-'
+        messages_map = {}
+        for row in sorted(rows, key=lambda row: (row.created_at or 0, row.id)):
+            message_id = row.id.removeprefix(prefix)
+            data = row.data if isinstance(row.data, dict) else {}
+            children_ids = data.get('childrenIds')
+            messages_map[message_id] = {
+                'id': message_id,
+                'parentId': data.get('parentId', row.parent_id),
+                'childrenIds': [child_id for child_id in children_ids if isinstance(child_id, str)]
+                if isinstance(children_ids, list)
+                else [],
+                'timestamp': data.get('timestamp', row.created_at or 0),
+            }
+
+        parent_ids = {message_id: message.get('parentId') for message_id, message in messages_map.items()}
+        for message_id, message in messages_map.items():
+            message['childrenIds'] = [
+                child_id
+                for child_id in message['childrenIds']
+                if parent_ids.get(child_id, message_id) == message_id
+            ]
+        for message_id, message in messages_map.items():
+            parent_id = message.get('parentId')
+            if parent_id in messages_map and message_id not in messages_map[parent_id]['childrenIds']:
+                messages_map[parent_id]['childrenIds'].append(message_id)
+
+        position = {
+            child_id: index
+            for message in messages_map.values()
+            for index, child_id in enumerate(message['childrenIds'])
+        }
+        return {
+            message_id: messages_map[message_id]
+            for message_id in sorted(
+                messages_map,
+                key=lambda message_id: (messages_map[message_id]['timestamp'] or 0, position.get(message_id, 0)),
+            )
+        }
+
     async def get_messages_by_user_id(
         self,
         user_id: str,

@@ -1630,7 +1630,12 @@ async def update_chat_by_id(
     db: AsyncSession = Depends(get_async_session),
 ):
     normalize_machine_id(form_data.chat)
-    chat = await Chats.get_chat_by_id(id, db=db)
+    needs_history = 'history' in form_data.chat or 'messages' in form_data.chat
+    chat = await (
+        Chats.get_chat_by_id(id, db=db)
+        if needs_history
+        else Chats.get_chat_without_history_by_id(id, db=db)
+    )
     if chat and chat.user_id != user.id:
         if form_data.variables is not None or form_data.folder_id is not None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
