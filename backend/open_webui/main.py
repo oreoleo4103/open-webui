@@ -879,9 +879,11 @@ def _light_model(model: dict) -> dict:
     return result
 
 
-@app.get('/api/models')
-@app.get('/api/v1/models')  # Experimental: Compatibility with OpenAI API
-async def get_models(
+def _project_models(models: list[dict], light: bool) -> list[dict]:
+    return [_light_model(model) for model in models] if light else models
+
+
+async def _get_models_uncached(
     request: Request,
     refresh: bool = False,
     light: bool = False,
@@ -891,16 +893,6 @@ async def get_models(
     cwd: str | None = None,
     user=Depends(get_verified_user),
 ):
-    cache = getattr(request.app.state, 'OPENSHA_MODEL_RESPONSE_CACHE', None)
-    if refresh and cache is not None:
-        cache.clear()
-    cache_key = (user.id, light)
-    cacheable = not WEBUI_AUTH and not refresh and not any((machine_id, terminal_id, chat_id, cwd))
-    if cacheable and cache:
-        cached = cache.get(cache_key)
-        if cached and time.monotonic() - cached[0] < _MODEL_RESPONSE_CACHE_TTL:
-            return Response(content=cached[1], media_type='application/json')
-
     all_models = await get_all_models(request, refresh=refresh, user=user)
 
     # Keep filter pipelines off the model menu; they work backstage.
@@ -960,13 +952,39 @@ async def get_models(
             )
         except Exception as exc:
             log.debug('Agent discovery unavailable: %s', type(exc).__name__)
-    if light:
-        models = [_light_model(model) for model in models]
+    models = _project_models(models, light)
     try:
-        response = JSONResponse({'data': models})
+        return JSONResponse({'data': models})
     except (TypeError, ValueError):
         return {'data': models}
-    if cacheable:
+
+
+@app.get('/api/models')
+@app.get('/api/v1/models')  # Experimental: Compatibility with OpenAI API
+async def get_models(
+    request: Request,
+    refresh: bool = False,
+    light: bool = False,
+    machine_id: str | None = None,
+    terminal_id: str | None = None,
+    chat_id: str | None = None,
+    cwd: str | None = None,
+    user=Depends(get_verified_user),
+):
+    cache = getattr(request.app.state, 'OPENSHA_MODEL_RESPONSE_CACHE', None)
+    if refresh and cache is not None:
+        cache.clear()
+    cache_key = (user.id, light)
+    cacheable = not WEBUI_AUTH and not refresh and not any((machine_id, terminal_id, chat_id, cwd))
+    if cacheable and cache:
+        cached = cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _MODEL_RESPONSE_CACHE_TTL:
+            return Response(content=cached[1], media_type='application/json')
+
+    response = await _get_models_uncached(
+        request, refresh, light, machine_id, terminal_id, chat_id, cwd, user
+    )
+    if cacheable and isinstance(response, Response):
         if cache is None:
             cache = {}
             request.app.state.OPENSHA_MODEL_RESPONSE_CACHE = cache
