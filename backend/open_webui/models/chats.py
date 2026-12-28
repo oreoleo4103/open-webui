@@ -1909,12 +1909,24 @@ class ChatTable:
         except Exception:
             return None
 
-    async def get_chat_metadata_by_id(self, id: str) -> Row | None:
+    async def get_chat_without_history_by_id(self, id: str, db: AsyncSession | None = None) -> ChatModel | None:
+        try:
+            async with get_async_db_context(db) as session:
+                chat_item = await session.get(Chat, id)
+                if chat_item is None:
+                    return None
+                model = ChatModel.model_validate(chat_item)
+                model.chat = self._without_history(self._clean_null_bytes(model.chat))
+                return model
+        except Exception:
+            return None
+
+    async def get_chat_metadata_by_id(self, id: str, db: AsyncSession | None = None) -> Row | None:
         """
         Fetch a chat's row columns without its messages, which live in chat_message rows.
         """
         try:
-            async with get_async_db_context() as session:
+            async with get_async_db_context(db) as session:
                 result = await session.execute(
                     select(
                         Chat.id,
@@ -1980,10 +1992,16 @@ class ChatTable:
         *,
         permission: Literal['read', 'write'] = 'read',
         chat: Chat | ChatModel | None = None,
+        include_history: bool = True,
     ) -> ChatModel | None:
         if user.role not in {'user', 'admin'}:
             return None
-        chat = chat if chat is not None else await self.get_chat_by_id(id, db=db)
+        if chat is None:
+            chat = await (
+                self.get_chat_by_id(id, db=db)
+                if include_history
+                else self.get_chat_without_history_by_id(id, db=db)
+            )
         if chat and await self.has_chat_access(id, user, db=db, permission=permission, chat=chat):
             return ChatModel.model_validate(chat)
         return None
@@ -2043,13 +2061,29 @@ class ChatTable:
                 return True
         return False
 
-    async def filter_run_ids_by_user_id(self, chat, user_id: str, run_ids: list[str]) -> list[str]:
+    async def filter_run_ids_by_user_id(
+        self, chat, user_id: str, run_ids: list[str], db: AsyncSession | None = None
+    ) -> list[str]:
         if not run_ids:
             return []
-        actors = {
-            (m.get('meta') or {}).get('run_id'): m.get('user_id') or chat.user_id
-            for m in (chat.chat.get('history', {}).get('messages') or {}).values()
-        }
+        messages = (chat.chat.get('history', {}).get('messages') or {}).values()
+        if messages:
+            actors = {
+                (m.get('meta') or {}).get('run_id'): m.get('user_id') or chat.user_id
+                for m in messages
+            }
+        else:
+            async with get_async_db_context(db) as session:
+                result = await session.execute(
+                    select(ChatMessage.user_id, ChatMessage.meta).where(
+                        ChatMessage.chat_id == chat.id,
+                        ChatMessage.meta['run_id'].as_string().in_(run_ids),
+                    )
+                )
+                actors = {
+                    (meta or {}).get('run_id'): author_id or chat.user_id
+                    for author_id, meta in result.all()
+                }
         return [run_id for run_id in run_ids if actors.get(run_id, chat.user_id) == user_id]
 
     async def is_chat_owner(self, id: str, user_id: str, db: AsyncSession | None = None) -> bool:

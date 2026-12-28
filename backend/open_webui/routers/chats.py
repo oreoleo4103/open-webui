@@ -198,14 +198,12 @@ async def chat_response(chat, tags=None, db=None) -> ChatResponse:
 
 
 async def light_chat_response(chat, db=None) -> ChatResponse:
-    """OpenSHA patch: mutation responses carry no history/messages — on big chats that body
-    alone is tens of MB and stalls the single process. OpenSHA's clients ignore the body;
-    socket events (MESSAGE_DELETED, CHAT_UPDATED, chat:messages) carry the changes."""
-    resp = await chat_response(chat, db=db)
-    if resp.chat:
-        resp.chat.pop('history', None)
-        resp.chat.pop('messages', None)
-    return resp
+    """Return mutation metadata without constructing a full-history response model."""
+    if chat is not None and chat.chat:
+        chat = chat.model_copy(
+            update={'chat': {key: value for key, value in chat.chat.items() if key not in ('history', 'messages')}}
+        )
+    return await chat_response(chat, db=db)
 
 
 async def shared_chat_response(chat, user=None, db=None):
@@ -1588,6 +1586,7 @@ async def update_chat_view(
 async def get_chat_by_id(
     id: str,
     request: Request,
+    light: bool = False,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -1595,6 +1594,7 @@ async def get_chat_by_id(
         id,
         user,
         db=db,
+        include_history=not light,
     )
 
     if chat:
@@ -1603,18 +1603,16 @@ async def get_chat_by_id(
         chat = await ensure_chat_selections(chat)
         data = await shared_chat_response(chat, user, db=db)
         data['write_access'] = await Chats.has_chat_access(id, user, db=db, permission='write', chat=chat)
-        data = apply_response_streams(
-            data,
-            await get_response_streams_by_chat_id(request.app.state.redis, id),
-        )
-        data['context_usage'] = await get_chat_context_usage(chat)
-        data['run_ids'] = (
-            await Chats.filter_run_ids_by_user_id(
-                chat, user.id, await list_run_ids_by_item_id(request.app.state.redis, id)
+        if not light:
+            data = apply_response_streams(
+                data,
+                await get_response_streams_by_chat_id(request.app.state.redis, id),
             )
-            if data['write_access']
-            else []
-        )
+            data['context_usage'] = await get_chat_context_usage(chat)
+        else:
+            data['context_usage'] = None
+        run_ids = await list_run_ids_by_item_id(request.app.state.redis, id) if data['write_access'] else []
+        data['run_ids'] = await Chats.filter_run_ids_by_user_id(chat, user.id, run_ids, db=db)
         return data
 
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)
@@ -1781,7 +1779,7 @@ async def update_chat_message_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_by_id(id, db=db)
+    chat = await Chats.get_chat_metadata_by_id(id, db=db)
 
     if not chat:
         raise HTTPException(
@@ -1843,7 +1841,7 @@ async def update_chat_message_by_id(
         subject_id=message_id,
         data={'chat_id': id, 'content_preview': (form_data.content or '')[:300]},
     )
-    return await light_chat_response(await Chats.get_chat_by_id(id) or chat, db=db)  # OpenSHA patch: no history
+    return await light_chat_response(chat, db=db)
 
 
 @router.delete('/{id}/messages/{message_id}', response_model=ChatResponse | None)
@@ -1854,7 +1852,7 @@ async def delete_chat_message_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    chat = await Chats.get_chat_by_id(id, db=db)
+    chat = await Chats.get_chat_metadata_by_id(id, db=db)
 
     if not chat:
         raise HTTPException(
