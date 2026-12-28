@@ -46,7 +46,12 @@ from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
+from open_webui.utils.misc import (
+    convert_logit_bias_input_to_json,
+    filter_empty_assistant_messages,
+    get_provider_function,
+    merge_tool_call_batches,
+)
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
@@ -1625,6 +1630,9 @@ async def generate_chat_completion(
     # For Chat Completions, strip image parts from multimodal tool messages
     # (Chat Completions doesn't support images in tool content).
     if not is_responses and 'messages' in payload:
+        payload['messages'] = filter_empty_assistant_messages(
+            payload['messages'], preserve_last=bool(payload.get('continue_final_message'))
+        )
         for message in payload['messages']:
             # Responses reasoning items mean nothing to a Chat Completions provider.
             message.pop('reasoning_items', None)

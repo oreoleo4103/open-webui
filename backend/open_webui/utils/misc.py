@@ -194,6 +194,22 @@ def is_empty_reply(message: dict) -> bool:
     return message.get('role') == 'assistant' and not message.get('content') and not message.get('output')
 
 
+def filter_empty_assistant_messages(messages: list[dict], *, preserve_last: bool = False) -> list[dict]:
+    """Drop assistant turns with neither content nor tool calls, except explicit continuations."""
+    last_index = len(messages) - 1
+    return [
+        message
+        for index, message in enumerate(messages)
+        if not (
+            message.get('role') == 'assistant'
+            and not message.get('content')
+            and not message.get('tool_calls')
+            and not message.get('prefix')
+            and not (preserve_last and index == last_index)
+        )
+    ]
+
+
 def get_message_list(messages_map, message_id):
     """
     Reconstructs a list of messages in order up to the specified message_id.
