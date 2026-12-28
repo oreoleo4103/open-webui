@@ -844,17 +844,63 @@ if ENABLE_SCIM:
 # Chat Endpoints
 
 
+_MODEL_RESPONSE_CACHE_TTL = 30.0
+_MODEL_LIGHT_KEYS = (
+    'id',
+    'name',
+    'object',
+    'created',
+    'description',
+    'owned_by',
+    'connection_type',
+    'urlIdx',
+    'provider',
+    'tags',
+    'info',
+    'actions',
+    'filters',
+    'agent',
+    'preset',
+    'pipe',
+    'loaded',
+    'router',
+)
+
+
+def _light_model(model: dict) -> dict:
+    result = {key: copy.deepcopy(model[key]) for key in _MODEL_LIGHT_KEYS if key in model}
+    openai = model.get('openai')
+    if isinstance(openai, dict):
+        result['openai'] = {
+            key: copy.deepcopy(openai[key])
+            for key in ('architecture', 'capabilities', 'supported_parameters')
+            if key in openai
+        }
+    return result
+
+
 @app.get('/api/models')
 @app.get('/api/v1/models')  # Experimental: Compatibility with OpenAI API
 async def get_models(
     request: Request,
     refresh: bool = False,
+    light: bool = False,
     machine_id: str | None = None,
     terminal_id: str | None = None,  # former name of machine_id
     chat_id: str | None = None,
     cwd: str | None = None,
     user=Depends(get_verified_user),
 ):
+    cache = getattr(request.app.state, 'OPENSHA_MODEL_RESPONSE_CACHE', None)
+    if refresh and cache is not None:
+        cache.clear()
+    cache_key = (user.id, light)
+    cacheable = not WEBUI_AUTH and not refresh and not any((machine_id, terminal_id, chat_id, cwd))
+    if cacheable and cache:
+        cached = cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _MODEL_RESPONSE_CACHE_TTL:
+            return Response(content=cached[1], media_type='application/json')
+
     all_models = await get_all_models(request, refresh=refresh, user=user)
 
     # Keep filter pipelines off the model menu; they work backstage.
@@ -914,10 +960,18 @@ async def get_models(
             )
         except Exception as exc:
             log.debug('Agent discovery unavailable: %s', type(exc).__name__)
+    if light:
+        models = [_light_model(model) for model in models]
     try:
-        return JSONResponse({'data': models})
+        response = JSONResponse({'data': models})
     except (TypeError, ValueError):
         return {'data': models}
+    if cacheable:
+        if cache is None:
+            cache = {}
+            request.app.state.OPENSHA_MODEL_RESPONSE_CACHE = cache
+        cache[cache_key] = (time.monotonic(), response.body)
+    return response
 
 
 @app.get('/api/models/base')

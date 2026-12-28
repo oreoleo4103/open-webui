@@ -291,6 +291,9 @@ class OllamaConfigForm(BaseModel):
 
 async def clear_models_cache(request: Request):
     await get_all_models.cache.clear()
+    cache = getattr(request.app.state, 'OPENSHA_MODEL_RESPONSE_CACHE', None)
+    if cache is not None:
+        cache.clear()
     redis = getattr(request.app.state, 'redis', None)
     if redis is not None:
         await redis.delete(BASE_MODELS_CACHE_KEY)
