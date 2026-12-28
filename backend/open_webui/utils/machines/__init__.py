@@ -466,7 +466,7 @@ async def find_machine_connection(user, machine_id, metadata=None, request=None)
         folder_id = chat.folder_id
         if folder_id and await get_folder_machine_mismatch(folder_id, machine_id):
             # A chat that was on another machine before keeps it.
-            full_chat = await Chats.get_chat_by_id(chat_id)
+            full_chat = await Chats.get_chat_without_history_by_id(chat_id)
             if full_chat is None or machine_id_of(full_chat.chat) != machine_id:
                 raise HTTPException(409, 'Chats in this folder run on its machine')
         if not chat.current_message_id:
@@ -524,7 +524,7 @@ async def find_machine_connection(user, machine_id, metadata=None, request=None)
     scope = (template.get('data') or {}).get('scope')
 
     if chat and not shared_session:
-        full_chat = await Chats.get_chat_by_id(chat_id)
+        full_chat = await Chats.get_chat_without_history_by_id(chat_id)
         if full_chat is None:
             raise HTTPException(403, 'Chat access denied')
         stored = machine_id_of(full_chat.chat)
