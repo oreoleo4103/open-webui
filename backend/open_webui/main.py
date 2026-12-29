@@ -1144,6 +1144,11 @@ async def embeddings(request: Request, form_data: dict, user=Depends(get_verifie
     return await generate_embeddings(request, form_data, user)
 
 
+# OpenSHA patch: the last agent catalog entry that listed each agent model id, kept so a flaky
+# discovery probe (or the 30 s failed-entry cache in Open Terminal) cannot fail the user's next send.
+_agent_models_last_good: dict[str, dict] = {}
+
+
 @app.post('/api/chat/completions')
 @app.post('/api/v1/chat/completions')  # Experimental: Compatibility with OpenAI API
 async def chat_completion(
@@ -1195,14 +1200,36 @@ async def chat_completion(
         parts = model_id.split(':', 3)
         if len(parts) != 4:
             raise HTTPException(400, 'Invalid agent model')
-        candidates = await get_agent_models(
-            request,
-            user,
-            form_data,
-            provider=parts[2],
-            cwd=requested_directory,
-        )
-        agent_model = next((item for item in candidates if item['id'] == model_id), None)
+        # OpenSHA patch (LK, 2026-12-29: "when I interrupt it I want to be able to send the next
+        # message"): discovery probes a fresh agent process on the machine on every send, a probe can
+        # fail (the terminal is busy, right after a Stop on the same session), and Open Terminal then
+        # serves that failed catalog for 30 s — so the next message died here with 400 "Agent model is
+        # unavailable on the selected machine" and could not be sent. Remember the last catalog entry
+        # that listed an agent, and continue with it when the fresh discovery misses.
+        for attempt in range(2):
+            try:
+                candidates = await get_agent_models(
+                    request,
+                    user,
+                    form_data,
+                    provider=parts[2],
+                    cwd=requested_directory,
+                )
+            except Exception as exc:
+                # A machine probe that times out or drops raised straight out of here before.
+                log.warning('Agent discovery for %s failed: %s: %s', model_id, type(exc).__name__, exc)
+                candidates = []
+            agent_model = next((item for item in candidates if item['id'] == model_id), None)
+            if agent_model is not None or _agent_models_last_good.get(model_id) is not None:
+                break
+            if attempt == 0:
+                # Open Terminal refreshes a stale catalog in the background; one short beat lets the
+                # retry pick the fresh result up.
+                await asyncio.sleep(1.2)
+        if agent_model is not None:
+            _agent_models_last_good[model_id] = agent_model
+        elif agent_model := _agent_models_last_good.get(model_id):
+            log.info('Agent discovery missed %s; continuing with the last known catalog entry', model_id)
         if agent_model is None:
             raise HTTPException(400, 'Agent model is unavailable on the selected machine')
 
