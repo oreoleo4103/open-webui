@@ -1,9 +1,20 @@
 """Models exposed by the selected Open Terminal environment."""
 
+import asyncio
+import os
+import time
 from urllib.parse import urlencode
 
 from open_webui.utils.agents.session import model_id
 from open_webui.utils.machines import MissingMachineContext, get_machine_json
+
+# OpenSHA patch: Open Terminal's /agents catalog spawns a throwaway agent process per call,
+# which added seconds of dead silence to every send and every picker open. Serve the catalog
+# from a short-lived cache keyed by (machine, provider, cwd); the TTL is the invalidation, so
+# a stale entry self-heals in OPENSHA_AGENT_DISCOVERY_TTL seconds.
+_DISCOVERY_TTL = float(os.getenv('OPENSHA_AGENT_DISCOVERY_TTL', '120'))
+_catalog_cache: dict[tuple[str, str, str], tuple[float, list]] = {}
+_catalog_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 
 
 def model_controls(model):
@@ -41,13 +52,33 @@ async def get_models(request, user, metadata, *, provider=None, cwd=None):
         if not cwd:
             directory = await get_machine_json(request, user, metadata, '/files/cwd')
             cwd = (directory or {}).get('cwd')
-        params = {'provider': provider} if provider else {}
-        if cwd:
-            params['cwd'] = cwd
-        path = '/agents' + ('?' + urlencode(params) if params else '')
-        catalog = await get_machine_json(request, user, metadata, path)
+        key = (machine_id, provider or '', cwd or '')
+        fresh = _catalog_cache.get(key)
+        if fresh and time.monotonic() - fresh[0] < _DISCOVERY_TTL:
+            return fresh[1]
+        # One fetch per key at a time, so parallel sends share one catalog instead of
+        # each spawning its own throwaway agent process.
+        async with _catalog_locks.setdefault(key, asyncio.Lock()):
+            fresh = _catalog_cache.get(key)
+            if fresh and time.monotonic() - fresh[0] < _DISCOVERY_TTL:
+                return fresh[1]
+            params = {'provider': provider} if provider else {}
+            if cwd:
+                params['cwd'] = cwd
+            path = '/agents' + ('?' + urlencode(params) if params else '')
+            catalog = await get_machine_json(request, user, metadata, path)
+            models = _catalog_models(machine_id, catalog)
     except MissingMachineContext:
         return []
+    # Empty catalogs (Open Terminal's 30 s failed-entry window) are NOT cached, so a send
+    # during that window falls through to main.py's last-known-good entry instead of being
+    # pinned to an empty catalog for the whole TTL.
+    if models:
+        _catalog_cache[key] = (time.monotonic(), models)
+    return models
+
+
+def _catalog_models(machine_id: str, catalog) -> list:
     if not catalog or catalog.get('protocol_version') != 1:
         return []
     models = [
