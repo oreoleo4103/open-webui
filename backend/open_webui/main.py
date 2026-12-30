@@ -1713,6 +1713,14 @@ async def chat_completion(
                         metadata['user_message_id'] = message.get('parentId')
                     else:
                         turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
+                        if (
+                            user_message
+                            and turn.get('parentId') is not None
+                            and user_message.get('parentId') != turn['parentId']
+                        ):
+                            # The turn was re-anchored (the device's leaf was gone server-side): the run
+                            # must resume from the anchor, not from a message the backend no longer has.
+                            user_message['parentId'] = turn['parentId']
                         event_emitter = await get_event_emitter(
                             {**metadata, 'message_id': turn['currentId']}, update_db=False
                         )

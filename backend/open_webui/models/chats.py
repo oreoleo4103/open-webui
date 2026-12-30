@@ -1301,11 +1301,17 @@ class ChatTable:
                 return False  # already queued
             if any(message.get('parentId') == placeholder_id for message in messages.values()):
                 return False  # the reply has follow-ups queued or branched under it; leave the branch alone
-            parent_id = (placeholder or {}).get('parentId') or user_message.get('parentId')
-            parent = messages.get(parent_id)
-            if not parent:
+            # The message re-enters the queue where it stood: under its own original parent. It must never
+            # hang under the placeholder's parent — that parent is this very message (a reply's parent is
+            # its user message), so it would end up parented to itself and the next send would 409
+            # "Parent message no longer exists." until the chat broke (LK, 2026-12-30). A root message has
+            # no parent to queue under; it stays put (its placeholder carries the stop error, so it does
+            # not look lost).
+            parent_id = user_message.get('parentId')
+            parent = messages.get(parent_id) if parent_id else None
+            if parent is None:
                 return False
-            # The message takes the placeholder's seat in its parent's children.
+            # The slot it hung in before the turn started: no placeholder inside it, itself kept.
             parent['childrenIds'] = [
                 *(
                     child_id
@@ -1386,6 +1392,13 @@ class ChatTable:
                 if parent_id is not None:
                     messages.update(await ChatMessages.get_messages_map_by_message_ids(chat_id, [parent_id], db=db))
                 if parent_id is not None and parent_id not in messages:
+                    # The device that sent this referenced a leaf the server no longer has: a requeue
+                    # deleted its empty placeholder and the device hadn't reloaded yet. Re-anchor the turn
+                    # to the chat's real leaf, like queue_user_message does, instead of answering 409 on
+                    # every retry until the chat looked dead (LK, 2026-12-30).
+                    anchored = chat.current_message_id
+                    parent_id = anchored if anchored and anchored in messages else None
+                if parent_id is not None and parent_id not in messages:
                     raise HTTPException(409, 'Parent message no longer exists.')
                 message = existing or (
                     dict(user_message)
@@ -1404,6 +1417,14 @@ class ChatTable:
                     )
                 elif 'models' in user_message and (existing.get('user_id') or chat.user_id) == user.id:
                     message = {**existing, 'models': user_message['models']}
+                if existing and (existing.get('meta') or {}).get('status') == 'pending':
+                    # This very message is the turn being answered now (auto-resume revives a stuck queued
+                    # message by re-sending it): it must not stay in the pending queue for good, or every
+                    # later device sees it queued and the idle pass would answer it a second time
+                    # (LK, 2026-12-30).
+                    meta = dict(existing.get('meta') or {})
+                    meta.pop('status', None)
+                    message = {**message, 'meta': meta}
                 turn[user_message_id] = self.upsert_message_to_history(
                     history, user_message_id, self._clean_null_bytes(message)
                 )
@@ -1435,7 +1456,11 @@ class ChatTable:
                 turn[parent_id] = history['messages'][parent_id]
                 if not existing:
                     await ChatMessages.upsert_message(parent_id, chat_id, chat.user_id, turn[parent_id], db=db)
-            return {'messages': turn, 'currentId': history['currentId']}
+            return {
+                'messages': turn,
+                'currentId': history['currentId'],
+                'parentId': parent_id if user_message else None,
+            }
 
     async def upsert_message_to_chat_by_id_and_message_id(
         self, id: str, message_id: str, message: dict, *, touch: bool = True
