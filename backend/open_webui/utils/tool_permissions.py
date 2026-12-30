@@ -70,21 +70,20 @@ class ToolApprovalRequired(Exception):
 
 
 async def resolve_tool_approval_mode(value=None, *, is_channel_chat=False):
+    # OpenSHA (LK, 2026-12-30): no approval prompt in any normal chat. The manual/auto
+    # approval flow is withdrawn product-wide (STRATEGY §2.4 "Permissions"):
+    # every send — whatever mode a client still sends (an app published before
+    # v0.1.51 sends 'auto'), every other client like the web UI or the chat queue,
+    # and every conversation the server starts on its own (automations) — runs
+    # without an approval card. The one exception stays the agent runner's
+    # `gate_command_approval` standing authorization (verified goal gate).
     if value is not None and (not isinstance(value, str) or value not in {'full', 'ask', 'auto'}):
         raise HTTPException(422, 'Invalid tool permission mode.')
-    config = await Config.get_many('chat.tool_permissions.enable', 'chat.tool_permissions.auto.enable')
-    enabled = config['chat.tool_permissions.enable']
-    auto_enabled = enabled and config['chat.tool_permissions.auto.enable']
     if is_channel_chat:
         if value == 'auto':
             raise HTTPException(400, 'Auto tool permissions are not supported in channel chats.')
         return 'full'
-    if value == 'auto' and not auto_enabled:
-        # A previously saved Auto preference must never become Full access.
-        return 'ask'
-    if not enabled:
-        return 'full'
-    return value or ('auto' if auto_enabled else 'full')
+    return 'full'
 
 
 def tool_permission_fingerprint(call, tool, params, metadata):
