@@ -4041,6 +4041,16 @@ async def background_tasks_handler(ctx):
 
     if message and 'model' in message:
         model_id = form_data['model'] if ctx.get('model', {}).get('owned_by') == 'router' else message['model']
+        # OpenSHA (LK, 2026-12-30): follow-ups and tags are generated on the model the chat's reply
+        # ran on (like titles) — a spent shared background key must not gate them. Agent replies
+        # carry the CLI model name in meta.model_name ("opencode/openwebui/eurouter.glm-5.3-flash");
+        # its last segment is Open WebUI's model id, checked against the catalog by the task
+        # endpoints. The agent id itself stays when no model_name is stored (sanitized, not
+        # reversible) and the task endpoint falls back to the System Model.
+        task_model = model_id
+        if isinstance(task_model, str) and task_model.startswith('agent:'):
+            name = str((message.get('meta') or {}).get('model_name') or '')
+            task_model = name.rsplit('/', 1)[-1] if name else task_model
         if tasks and messages:
             if TASKS.FOLLOW_UP_GENERATION in tasks and tasks[TASKS.FOLLOW_UP_GENERATION]:
                 follow_up_messages = list(messages)
@@ -4057,7 +4067,7 @@ async def background_tasks_handler(ctx):
                 res = await generate_follow_ups(
                     request,
                     {
-                        'model': model_id,
+                        'model': task_model,
                         'messages': follow_up_messages,
                         'message_id': metadata['message_id'],
                         'chat_id': metadata['chat_id'],
@@ -4183,19 +4193,10 @@ async def background_tasks_handler(ctx):
                         )
 
                 if TASKS.TAGS_GENERATION in tasks and tasks[TASKS.TAGS_GENERATION]:
-                    # OpenSHA (LK, 2026-12-30): tags are generated on the model the chat's reply ran
-                    # on (like titles) — a spent shared background key must not gate them. Agent
-                    # replies carry the CLI model name in meta.model_name ("opencode/openwebui/
-                    # eurouter.glm-5.3-flash"); its last segment is Open WebUI's model id, checked
-                    # against the catalog by the tags endpoint.
-                    tags_model = model_id
-                    if isinstance(tags_model, str) and tags_model.startswith('agent:'):
-                        name = str((message.get('meta') or {}).get('model_name') or '')
-                        tags_model = name.rsplit('/', 1)[-1] if name else tags_model
                     res = await generate_chat_tags(
                         request,
                         {
-                            'model': tags_model,
+                            'model': task_model,
                             'messages': messages,
                             'chat_id': metadata['chat_id'],
                         },

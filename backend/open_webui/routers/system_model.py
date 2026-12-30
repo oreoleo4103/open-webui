@@ -257,10 +257,21 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    system_model_id, system_model_params = await get_system_model_generation_config(model_id, models, 'follow_up')
+    # LK (2026-12-30): follow-ups are generated on the model the chat's reply ran on — that provider
+    # is evidently working for this chat, and a spent shared background key must not gate them. An
+    # explicit per-task override still wins; anything else (agent models, stale ids) falls back to
+    # the System Model.
+    follow_up_override = await Config.get('system_model.follow_up.model')
+    if follow_up_override in models and not follow_up_override.startswith('agent:'):
+        system_model_id = follow_up_override
+        system_model_params = {}
+    elif model_id in models and not model_id.startswith('agent:'):
+        system_model_id = model_id
+        system_model_params = {}
+    else:
+        system_model_id, system_model_params = await get_system_model_generation_config(model_id, models, 'follow_up')
 
     log.debug('generating chat title using model %s for user %s ', system_model_id, user.email)
-
     follow_up_template = await Config.get('system_model.follow_up.prompt_template')
     if follow_up_template != '':
         template = follow_up_template
