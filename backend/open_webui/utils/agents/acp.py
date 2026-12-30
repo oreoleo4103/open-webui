@@ -309,7 +309,7 @@ async def run(transport, output, prompt, images, options, *, auth_method=None, g
         if result.get('stopReason') == 'cancelled':
             raise ValueError('Agent cancelled the turn')
     except asyncio.CancelledError:
-        gate = options.get('gate')
+        gate = options.get('gate') or gate
         if gate is not None:
             # The user's Stop wins: disarm the gate, then unwind the turn.
             with contextlib.suppress(Exception):

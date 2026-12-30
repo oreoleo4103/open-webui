@@ -207,8 +207,20 @@ class GateController:
             return None
         try:
             state = await self.state()
-            if not state or state.get('status') != 'armed':
+            if not state or state.get('status') not in {'armed', 'pending_command'}:
                 return None
+            if state.get('status') == 'pending_command':
+                # The verification command is a standing authorization: one approval card, in every
+                # tool-permission mode (forced in utils/tool_permissions.py). Approve once; reject stops.
+                resolution = await self.output.approve(
+                    'gate_command_approval',
+                    {'objective': state.get('objective'), 'verify_command': state.get('verify_command')},
+                    {'kind': 'gate_command', 'verify_command': state.get('verify_command')},
+                )
+                if resolution.get('action') != 'approve' or resolution.get('timed_out'):
+                    await self._patch(lambda s: {**s, 'status': 'stopped'})
+                    return None
+                state = await self._patch(lambda s: {**s, 'status': 'armed'}) or state
             queued = await ChatMessages.has_queued_message(self.chat_id, self.metadata.get('message_id'))
             if queued:
                 # New user input wins this run; the queue drain answers it and the next run

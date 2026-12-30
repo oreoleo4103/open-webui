@@ -114,6 +114,11 @@ def approval_required_from_call(call, tool):
 
 
 async def requires_tool_approval(form_data, metadata, call, tool, params):
+    # OpenSHA patch (LK, 2026-12-30): the goal gate's verification command is a standing authorization
+    # to run one command on the machine after every turn until it passes. The runner asks for it
+    # explicitly (utils/agents/gate.py) — the one approval card this system keeps.
+    if call.get('name') == 'gate_command_approval':
+        return True
     mode = metadata.get('params', {}).get('tool_approval_mode', 'full')
     if mode == 'full' or (call.get('name') == 'ask_user' and tool.get('type') == 'builtin'):
         return False
