@@ -610,7 +610,18 @@ def _response_text(response: Any) -> str:
         message = choices[0].get('message') or {}
         if message.get('tool_calls'):
             return ''
-        return message.get('content') or message.get('reasoning_content') or ''
+        content = message.get('content')
+        if isinstance(content, list):
+            # Reasoning models answer non-streamed tasks as content pieces (the reason background tasks
+            # were once pinned to a non-reasoning model); only the text pieces are the answer.
+            content = '\n'.join(
+                piece.get('text') or ''
+                for piece in content
+                if isinstance(piece, dict)
+                and piece.get('type') not in ('thinking', 'reasoning')
+                and isinstance(piece.get('text'), str)
+            ).strip()
+        return content or message.get('reasoning_content') or ''
 
     parts = []
     for item in response.get('output') or []:
