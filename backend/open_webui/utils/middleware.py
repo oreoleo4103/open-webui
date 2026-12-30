@@ -4183,10 +4183,19 @@ async def background_tasks_handler(ctx):
                         )
 
                 if TASKS.TAGS_GENERATION in tasks and tasks[TASKS.TAGS_GENERATION]:
+                    # OpenSHA (LK, 2026-12-30): tags are generated on the model the chat's reply ran
+                    # on (like titles) — a spent shared background key must not gate them. Agent
+                    # replies carry the CLI model name in meta.model_name ("opencode/openwebui/
+                    # eurouter.glm-5.3-flash"); its last segment is Open WebUI's model id, checked
+                    # against the catalog by the tags endpoint.
+                    tags_model = model_id
+                    if isinstance(tags_model, str) and tags_model.startswith('agent:'):
+                        name = str((message.get('meta') or {}).get('model_name') or '')
+                        tags_model = name.rsplit('/', 1)[-1] if name else tags_model
                     res = await generate_chat_tags(
                         request,
                         {
-                            'model': model_id,
+                            'model': tags_model,
                             'messages': messages,
                             'chat_id': metadata['chat_id'],
                         },

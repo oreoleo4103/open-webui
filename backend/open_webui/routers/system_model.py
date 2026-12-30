@@ -318,7 +318,19 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    system_model_id, system_model_params = await get_system_model_generation_config(model_id, models, 'tags')
+    # LK (2026-12-30): chat tags are generated on the model the chat's reply ran on — that provider
+    # is evidently working for this chat, and a spent shared background key must not gate tags
+    # (tags stay wanted for later use even though no client shows them today). An explicit per-task
+    # override still wins; anything else (agent models, stale ids) falls back to the System Model.
+    tags_override = await Config.get('system_model.tags.model')
+    if tags_override in models and not tags_override.startswith('agent:'):
+        system_model_id = tags_override
+        system_model_params = {}
+    elif model_id in models and not model_id.startswith('agent:'):
+        system_model_id = model_id
+        system_model_params = {}
+    else:
+        system_model_id, system_model_params = await get_system_model_generation_config(model_id, models, 'tags')
 
     log.debug('generating chat tags using model %s for user %s ', system_model_id, user.email)
 

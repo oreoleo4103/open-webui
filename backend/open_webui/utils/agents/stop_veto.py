@@ -9,9 +9,11 @@ This is its replacement, modelled on Claude Code's Stop hook: when the agent tri
 its turn, the runner checks the stop and can block it with a reason, which continues the
 SAME session.
 
-The check is a Decisions API predicate against the checker model already configured for
-tool-permission decisions (`chat.tool_permissions.auto.decisions.*`; futro serves it at
-`deploy/futro/decisions`): "is this stop premature?" — milestone yields and
+The check is a Decisions API predicate. Since 2026-12-30 (LK) it rides the session's own model and
+key — the LLM that produced the actions it judges (the runner validates the agent's underlying chat
+model into `metadata.agent_chat_model`) — with the checker model configured for tool-permission
+decisions (`chat.tool_permissions.auto.decisions.*`; futro serves it at `deploy/futro/decisions`) as
+the fallback: "is this stop premature?" — milestone yields and
 summarize-and-wait block; answered questions, finished tasks and genuine blocks on the
 user (a decision only they can make, missing credentials, destructive or irreversible or
 costly actions) allow. Without that configuration the veto idles (logs once per run).
@@ -178,8 +180,10 @@ class StopVeto:
         if len(evidence.encode()) > MAX_EVIDENCE_BYTES:
             log.info('Stop veto evidence too large (%d bytes); allowing the stop', len(evidence.encode()))
             return None
+        # The checker rides the session's own model/key when it can (see runner.py agent_chat_model);
+        # the configured Decisions model is the fallback.
         payload = {
-            'model': settings['model'],
+            'model': self.metadata.get('agent_chat_model') or settings['model'],
             'input': evidence,
             'questions': [{'type': 'predicate', 'name': 'stop_is_premature', 'instructions': STOP_VETO_PROMPT}],
         }

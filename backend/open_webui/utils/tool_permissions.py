@@ -177,8 +177,16 @@ async def review_with_decisions(form_data, metadata, call, tool, params):
     if len(evidence.encode()) > 65536:
         call['permission_review'] = {'reason': 'context_too_large'}
         return True
+    # OpenSHA (LK, 2026-12-30): the review runs on the same model and key as the LLM that
+    # produced the call — that provider is evidently alive for this session, and a spent shared
+    # checker key must not gate reviews (Mistral's 402'd every review on 2026-12-30). Agent runs
+    # carry their underlying chat model in `agent_chat_model` (catalog-validated by the runner);
+    # anything else falls back to the configured Decisions model.
+    session_model = metadata.get('agent_chat_model') or metadata.get('selected_model_id') or metadata.get('model_id')
+    if not isinstance(session_model, str) or not session_model or session_model.startswith('agent:'):
+        session_model = settings['model']
     payload = {
-        'model': settings['model'],
+        'model': session_model,
         'input': evidence,
         'questions': [
             {

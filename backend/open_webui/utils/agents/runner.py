@@ -153,6 +153,16 @@ async def run(request, form_data, user, metadata, model):
             # The agent can't continue from an earlier turn: start a new conversation from the transcript.
             previous = {key: value for key, value in previous.items() if key != 'session_id'}
     metadata['machine_id'] = agent['machine_id']
+    # OpenSHA (LK, 2026-12-30): the Decisions reviewer — the stop veto and any tool-permission
+    # review — runs on the same model and key as the LLM that produced the actions it judges (that
+    # provider is evidently alive for this session; a spent shared checker key must not gate
+    # reviews — Mistral's 402'd every review on 2026-12-30). The agent CLI names its model with a
+    # provider prefix ("openwebui/eurouter.glm-5.3-flash"); the last segment is Open WebUI's model
+    # id. When that is not a servable model (OpenCode's own models), callers fall back to the
+    # configured Decisions model.
+    underlying = str(agent.get('model') or '').rsplit('/', 1)[-1].strip()
+    if underlying and underlying in request.app.state.MODELS and not underlying.startswith('agent:'):
+        metadata['agent_chat_model'] = underlying
     transport = await MachineTransport.resolve(request, user, metadata)
     output = Output(metadata, user, transport.raise_if_failed, form_data)
     output.state = {
