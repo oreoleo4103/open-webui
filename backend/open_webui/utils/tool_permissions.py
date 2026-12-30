@@ -70,13 +70,11 @@ class ToolApprovalRequired(Exception):
 
 
 async def resolve_tool_approval_mode(value=None, *, is_channel_chat=False):
-    # OpenSHA (LK, 2026-12-30): no approval prompt in any normal chat. The manual/auto
-    # approval flow is withdrawn product-wide (STRATEGY §2.4 "Permissions"):
-    # every send — whatever mode a client still sends (an app published before
-    # v0.1.51 sends 'auto'), every other client like the web UI or the chat queue,
-    # and every conversation the server starts on its own (automations) — runs
-    # without an approval card. The one exception stays the agent runner's
-    # `gate_command_approval` standing authorization (verified goal gate).
+    # OpenSHA (LK, 2026-12-30): no approval prompt in any chat. The manual/auto approval flow is
+    # withdrawn product-wide (STRATEGY §2.4 "Permissions"): every send — whatever mode a client
+    # still sends (an app published before v0.1.51 sends 'auto'), every other client like the web
+    # UI or the chat queue, and every conversation the server starts on its own (automations) —
+    # runs without an approval card.
     if value is not None and (not isinstance(value, str) or value not in {'full', 'ask', 'auto'}):
         raise HTTPException(422, 'Invalid tool permission mode.')
     if is_channel_chat:
@@ -113,11 +111,6 @@ def approval_required_from_call(call, tool):
 
 
 async def requires_tool_approval(form_data, metadata, call, tool, params):
-    # OpenSHA patch (LK, 2026-12-30): the goal gate's verification command is a standing authorization
-    # to run one command on the machine after every turn until it passes. The runner asks for it
-    # explicitly (utils/agents/gate.py) — the one approval card this system keeps.
-    if call.get('name') == 'gate_command_approval':
-        return True
     mode = metadata.get('params', {}).get('tool_approval_mode', 'full')
     if mode == 'full' or (call.get('name') == 'ask_user' and tool.get('type') == 'builtin'):
         return False

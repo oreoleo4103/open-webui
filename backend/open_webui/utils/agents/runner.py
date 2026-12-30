@@ -173,12 +173,12 @@ async def run(request, form_data, user, metadata, model):
     if not cwd:
         raise ValueError('Agent working directory is unavailable')
     output.state['cwd'] = cwd
-    # OpenSHA goal gate (LK, 2026-12-30): the loop lives in acp.run and only ACP providers support it,
+    # OpenSHA stop veto (LK, 2026-12-30): the loop lives in acp.run and only ACP providers support it,
     # so the controller is handed over per provider instead of through `options` (which is serialized
     # into the agent session's create request on the machine).
-    from .gate import GateController
+    from .stop_veto import StopVeto
 
-    gate = GateController(user, metadata, output, transport)
+    veto = StopVeto(user, metadata, output)
     files = copy.deepcopy((metadata.get('user_message') or {}).get('files') or form_data.get('files') or [])
     uploads = [f for f in files if f.get('type') != 'filesystem' and f.get('id')]
     await upload_files_to_machine(request, user, uploads, metadata, {})
@@ -293,7 +293,7 @@ async def run(request, form_data, user, metadata, model):
             raise ValueError('Update Open Terminal to regenerate or edit earlier messages in this chat')
         extra = {'auth_method': 'cursor_login'} if agent['provider'] == 'cursor' else {}
         if run_provider is acp.run:
-            extra['gate'] = gate
+            extra['veto'] = veto
         await run_provider(
             transport,
             output,

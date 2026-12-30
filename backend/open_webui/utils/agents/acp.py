@@ -3,8 +3,42 @@
 import asyncio
 import contextlib
 import json
+import os
+import time
 
 from . import reasoning_effort
+
+
+# --- OpenSHA patch: run watchdog (dead or wedged agent) ----------------------------
+# An agent process that ends or wedges without finishing its turn reported nothing:
+# the machine bridge sends `exit` when it sees the process go (and the carrier fails
+# pending writers), but a hung process whose spawned child holds its stdout (or one
+# that wedges waiting on its provider) stays "running" forever, so the prompt below
+# awaits it for hours and every device kept showing "Working…" on a message that is
+# done:false with no error (live on leo-desktop→futro, 2026-12-29/30: a Cowork session
+# died at its final step in a provider 502 burst and spun for ~14 h). While a prompt
+# is pending this watchdog races it with two checks:
+#   - liveness: GET /agents/sessions/{sid} says running:false, or the machine no
+#     longer knows the session (restart) — the agent is provably gone; abort at once.
+#   - inactivity: no ACP message at all for WATCHDOG_IDLE_SECS (10 min). A silent
+#     in-flight tool call or a pending approval card (user deciding, ask_user/open
+#     question) suspends that rule; tool-call life still
+#     counts, so real waits don't trip it. Abort when silence lasts that long anyway.
+# Both raise; the error lands in the message (done + error) through the normal agent
+# error path, so the reply stops instead of hanging. Env-tunable, 0 disables a rule.
+def _watchdog_secs(name: str, default: float) -> float:
+    raw = os.environ.get(name, '')
+    try:
+        return max(float(raw), 0) if raw else default
+    except ValueError:
+        return default
+
+
+WATCHDOG_POLL_SECS = _watchdog_secs('OPENSHA_AGENT_WATCHDOG_POLL_SECS', 20)
+WATCHDOG_IDLE_SECS = _watchdog_secs('OPENSHA_AGENT_WATCHDOG_IDLE_SECS', 600)
+WATCHDOG_STUCK_SECS = _watchdog_secs('OPENSHA_AGENT_WATCHDOG_STUCK_SECS', 2400)
+WATCHDOG_POLL_FAILURES = _watchdog_secs('OPENSHA_AGENT_WATCHDOG_POLL_FAILURES', 5)
+# --- end OpenSHA patch ------------------------------------------------------------
 
 
 class Client:
@@ -12,6 +46,9 @@ class Client:
         self.transport, self.handle = transport, handle
         self.messages = transport.read_messages()
         self.sequence = 0
+        # OpenSHA run watchdog: touched on every ACP message received, so the
+        # inactivity rule measures what the agent actually sent, not this client.
+        self.on_message = None
 
     async def send(self, message):
         await self.transport.write(json.dumps({'jsonrpc': '2.0', **message}) + '\n')
@@ -22,6 +59,8 @@ class Client:
         async with asyncio.timeout(timeout):
             await self.send({'id': request_id, 'method': method, 'params': params})
             async for message in self.messages:
+                if self.on_message:
+                    self.on_message()
                 if message.get('id') == request_id and 'method' not in message:
                     if 'error' in message:
                         raise ValueError(message['error'].get('message', 'Agent request failed'))
@@ -118,7 +157,7 @@ async def elicit(output, params, request):
     return {'action': 'accept', 'content': content}
 
 
-async def run(transport, output, prompt, images, options, *, auth_method=None, gate=None):
+async def run(transport, output, prompt, images, options, *, auth_method=None, veto=None):
     session_id = None
     streaming = False
     tools = {}
@@ -191,6 +230,59 @@ async def run(transport, output, prompt, images, options, *, auth_method=None, g
                 )
 
     client = Client(transport, handle)
+    # OpenSHA run watchdog: the inactivity clock below measures the agent's own traffic.
+    watchdog_activity = {'last_message': time.monotonic()}
+    client.on_message = lambda: watchdog_activity.update(last_message=time.monotonic())
+
+    async def watch_agent():
+        """OpenSHA run watchdog: raises while a prompt is pending when the agent is
+        provably gone (process ended, session dropped from the machine) or has gone
+        silent far longer than a healthy wait (a silent in-flight tool call and a
+        pending approval card suspend the silence rule; a dead process does not)."""
+        failures = 0
+        while True:
+            await asyncio.sleep(WATCHDOG_POLL_SECS)
+            ready = transport.session_id
+            try:
+                info = await transport.request('GET', f'/agents/sessions/{ready}') if ready else {}
+                failures = 0
+            except ValueError as exc:
+                # 404: the machine no longer knows this session — it ended or reboots.
+                raise ValueError(
+                    'The agent session is gone from its machine without finishing this reply. '
+                    'Send again to continue from where it stopped.'
+                ) from exc
+            except Exception:
+                # Unreachable right now; a few missed probes keep trying, and the
+                # carrier's own disconnect rule (60 s) aborts sooner on a hard loss.
+                failures += 1
+                if failures >= WATCHDOG_POLL_FAILURES:
+                    raise ValueError(
+                        'The agent environment has been unreachable; the reply cannot continue. '
+                        'Send again once the machine is back online.'
+                    )
+                continue
+            if info.get('running') is False:
+                raise ValueError(
+                    'The agent process ended without finishing this reply. '
+                    'Send again to continue from where it stopped.'
+                )
+            idle = time.monotonic() - watchdog_activity['last_message']
+            tool_in_flight = any(
+                (t.get('status') or 'in_progress') not in {'completed', 'failed'} for t in tools.values()
+            )
+            approval_pending = any(
+                i.get('type') == 'function_call' and i.get('status') == 'pending' for i in output.items
+            )
+            limit = WATCHDOG_STUCK_SECS if tool_in_flight else WATCHDOG_IDLE_SECS
+            if not approval_pending and idle >= limit:
+                minutes = int(idle // 60)
+                reason = 'a long-lived tool call alone' if tool_in_flight else 'no activity at all'
+                raise ValueError(
+                    f'The agent stopped responding ({reason}, {minutes} min without a sign of life). '
+                    'Send again to continue from where it stopped.'
+                )
+
     try:
         initialized = await client.request(
             'initialize',
@@ -281,12 +373,38 @@ async def run(transport, output, prompt, images, options, *, auth_method=None, g
             prefix, data = image.split(',', 1)
             content.append({'type': 'image', 'mimeType': prefix[5:].split(';')[0], 'data': data})
         streaming = True
-        # OpenSHA goal gate (LK, 2026-12-30): after each turn, the gate runs the approved verification
-        # command and, while it fails within the round/no-progress limits, continues the SAME session
-        # with a continuation prompt. Everything streams into the same reply, so each round is visible
-        # in the steps line, and the run only ends when the gate says so.
+
+        async def prompt_watched(watch_params):
+            """session/prompt raced against the run watchdog: a finish or a real
+            failure wins; a dead/wedged agent aborts the reply with an error instead
+            of hanging it forever."""
+            prompt_task = asyncio.create_task(client.request('session/prompt', watch_params, timeout=None))
+            watchdog_task = asyncio.create_task(watch_agent())
+            try:
+                done, _ = await asyncio.wait({prompt_task, watchdog_task}, return_when=asyncio.FIRST_COMPLETED)
+                if watchdog_task in done and not watchdog_task.cancelled() and watchdog_task.exception() is not None:
+                    # The watchdog has first claim: its abort explains the failure directly.
+                    prompt_task.cancel()
+                    raise watchdog_task.exception()
+                if prompt_task in done and not prompt_task.cancelled():
+                    exc = prompt_task.exception()
+                    if exc is not None:
+                        raise exc
+                    return prompt_task.result()
+                prompt_task.cancel()
+                raise ValueError('The agent stopped responding before finishing this reply.')
+            finally:
+                for task in (prompt_task, watchdog_task):
+                    task.cancel()
+                await asyncio.gather(prompt_task, watchdog_task, return_exceptions=True)
+
+        # OpenSHA stop veto (LK, 2026-12-30): after each turn, the veto checks whether the stop is
+        # premature — a milestone yield, summarize-and-wait, unfinished asked-for work — and continues
+        # the SAME session with the veto instructions while it is. Everything streams into the same
+        # reply, so every block is visible in the steps line. The check is fail-open: a broken veto
+        # allows the stop and never traps a reply.
         while True:
-            result = await client.request('session/prompt', {'sessionId': session_id, 'prompt': content}, timeout=None)
+            result = await prompt_watched({'sessionId': session_id, 'prompt': content})
             if result.get('usage'):
                 usage = result['usage']
                 output.usage = {
@@ -294,14 +412,14 @@ async def run(transport, output, prompt, images, options, *, auth_method=None, g
                     'output_tokens': usage.get('outputTokens', 0),
                     'total_tokens': usage.get('totalTokens', 0),
                 }
-            gate = options.get('gate') or gate
-            if gate is None:
+            if result.get('stopReason') == 'cancelled':
                 break
-            next_text = None
+            if veto is None:
+                break
             try:
-                next_text = await gate.next_round()
+                next_text = await veto.check_stop(result.get('stopReason'))
             except Exception:
-                # The controller handles and records its own failures; ending the run is fail-closed.
+                # The controller handles and logs its own failures; allowing the stop is fail-open.
                 next_text = None
             if not next_text:
                 break
@@ -309,11 +427,6 @@ async def run(transport, output, prompt, images, options, *, auth_method=None, g
         if result.get('stopReason') == 'cancelled':
             raise ValueError('Agent cancelled the turn')
     except asyncio.CancelledError:
-        gate = options.get('gate') or gate
-        if gate is not None:
-            # The user's Stop wins: disarm the gate, then unwind the turn.
-            with contextlib.suppress(Exception):
-                await gate.stop()
         if session_id:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
