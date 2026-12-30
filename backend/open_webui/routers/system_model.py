@@ -180,7 +180,20 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    system_model_id, system_model_params = await get_system_model_generation_config(model_id, models, 'title')
+    # LK (2026-12-30): a chat's title is generated on the model/key its first successful message ran on —
+    # that provider is evidently working for this chat, and a spent shared background key must not gate
+    # titles (Mistral's spent key 402'd every title request on 2026-12-30, leaving chats on the
+    # first-words fallback). An explicit per-task override still wins; anything else (agent models,
+    # stale ids) falls back to the System Model.
+    title_override = await Config.get('system_model.title.model')
+    if title_override in models and not title_override.startswith('agent:'):
+        system_model_id = title_override
+        system_model_params = {}
+    elif model_id in models and not model_id.startswith('agent:'):
+        system_model_id = model_id
+        system_model_params = {}
+    else:
+        system_model_id, system_model_params = await get_system_model_generation_config(model_id, models, 'title')
     if system_model_id not in models or system_model_id.startswith('agent:'):
         return JSONResponse(content={'detail': 'No system model configured for agent chat titles'})
 
