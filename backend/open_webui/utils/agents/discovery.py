@@ -10,11 +10,19 @@ from open_webui.utils.machines import MissingMachineContext, get_machine_json
 
 # OpenSHA patch: Open Terminal's /agents catalog spawns a throwaway agent process per call,
 # which added seconds of dead silence to every send and every picker open. Serve the catalog
-# from a short-lived cache keyed by (machine, provider, cwd); the TTL is the invalidation, so
-# a stale entry self-heals in OPENSHA_AGENT_DISCOVERY_TTL seconds.
+# from a short-lived cache keyed by (machine, provider); the TTL is the invalidation, so
+# a stale entry self-heals in OPENSHA_AGENT_DISCOVERY_TTL seconds. The installed agent CLIs'
+# catalogs do not vary by folder, and probing per cwd re-probed the same machine once per
+# project every TTL (LK, 2026-12-29: /agents hit every few seconds) — so the probe runs in the
+# machine's home and every chat folder shares one cached catalog.
 _DISCOVERY_TTL = float(os.getenv('OPENSHA_AGENT_DISCOVERY_TTL', '120'))
-_catalog_cache: dict[tuple[str, str, str], tuple[float, list]] = {}
-_catalog_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+_catalog_cache: dict[tuple[str, str], tuple[float, list]] = {}
+_catalog_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def clear_discovery_cache():
+    """Drop cached catalogs; called on an explicit model refresh."""
+    _catalog_cache.clear()
 
 
 def model_controls(model):
@@ -49,10 +57,9 @@ async def get_models(request, user, metadata, *, provider=None, cwd=None):
     if not machine_id:
         return []
     try:
-        if not cwd:
-            directory = await get_machine_json(request, user, metadata, '/files/cwd')
-            cwd = (directory or {}).get('cwd')
-        key = (machine_id, provider or '', cwd or '')
+        # cwd is deliberately ignored: the catalog is machine-wide, not folder-specific, and
+        # per-folder probing spawned one throwaway agent process per project every TTL.
+        key = (machine_id, provider or '')
         fresh = _catalog_cache.get(key)
         if fresh and time.monotonic() - fresh[0] < _DISCOVERY_TTL:
             return fresh[1]
@@ -63,8 +70,6 @@ async def get_models(request, user, metadata, *, provider=None, cwd=None):
             if fresh and time.monotonic() - fresh[0] < _DISCOVERY_TTL:
                 return fresh[1]
             params = {'provider': provider} if provider else {}
-            if cwd:
-                params['cwd'] = cwd
             path = '/agents' + ('?' + urlencode(params) if params else '')
             catalog = await get_machine_json(request, user, metadata, path)
             models = _catalog_models(machine_id, catalog)

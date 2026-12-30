@@ -328,8 +328,12 @@ DATABASE_ENABLE_SQLITE_WAL = os.getenv('DATABASE_ENABLE_SQLITE_WAL', 'True').low
 DATABASE_SQLITE_PRAGMA_SYNCHRONOUS = os.getenv('DATABASE_SQLITE_PRAGMA_SYNCHRONOUS', 'NORMAL')
 
 # PRAGMA busy_timeout (ms): how long a connection waits for a write lock
-# before raising SQLITE_BUSY.
-DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT = os.getenv('DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT', '5000')
+# before raising SQLITE_BUSY. OpenSHA: 5 s was too tight — a big agent message row
+# (the tool-call output blob) rewritten under BEGIN IMMEDIATE can hold the write
+# lock for milliseconds-to-seconds, and with two agent chats writing at once, sends
+# came back 400 "database is locked" (LK, 2026-12-29). 20 s makes the rare overlap
+# wait instead of failing; writes still commute with reads under WAL.
+DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT = os.getenv('DATABASE_SQLITE_PRAGMA_BUSY_TIMEOUT', '20000')
 
 # PRAGMA cache_size: negative value = KiB.  -65536 ≈ 64 MB page cache.
 DATABASE_SQLITE_PRAGMA_CACHE_SIZE = os.getenv('DATABASE_SQLITE_PRAGMA_CACHE_SIZE', '-65536')

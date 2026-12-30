@@ -254,7 +254,30 @@ async def run(request, form_data, user, metadata, model):
     ended = asyncio.Event()
     steering = asyncio.create_task(steer_queued_messages(request, user, output, ended))
     try:
-        session = await transport.start(agent['provider'], options)
+        # OpenSHA patch (LK, 2026-12-29): Open Terminal returns 409 "Another agent turn is running
+        # in this conversation" while a previous turn's session is still registered there — a run
+        # that just stopped and is unwinding (its close can take tens of seconds), or a session the
+        # fork failed to delete on a blip. Open Terminal drops the stale entry after ~10 s, so a
+        # bounded retry beats failing the user's send; sends while a run is genuinely active are
+        # queued before this point (main.py), never repeated against a live turn.
+        session = None
+        for attempt in range(1, 36):
+            try:
+                session = await transport.start(agent['provider'], options)
+                break
+            except ValueError as exc:
+                if 'Another agent turn' not in str(exc):
+                    raise
+                if attempt == 1:
+                    log.info(
+                        'Agent session for chat %s is still registered on the machine; waiting for it to clear',
+                        metadata.get('chat_id'),
+                    )
+                await asyncio.sleep(2)
+        if session is None:
+            raise ValueError(
+                'Another agent turn is still running in this conversation. Stop it or try again shortly.'
+            )
         if (
             agent['provider'] == 'claude-code'
             and (resume_at or fork)

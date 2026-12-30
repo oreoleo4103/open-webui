@@ -33,10 +33,17 @@ class Client:
 # --- OpenSHA patch: slim stored agent tool payloads -------------------------------
 # The raw ACP update (rawOutput/content) can hold megabytes per tool call (base64
 # screenshots, full command stdout), and OWUI persisted it twice (provider_data +
-# result), which made agent chats grow to tens of MB. The approval flow only checks
-# provider_data presence + status (utils/tool_approval.py), so keep identity fields only.
+# result), which made agent chats grow to tens of MB. Every later save of the message
+# then rewrites that row under the SQLite write lock (LK, 2026-12-29: the lock burst
+# behind "database is locked" send rejections). The approval flow only checks
+# provider_data presence + status (utils/tool_permissions.py), and the app reads
+# rawOutput.metadata for its agent count, so keep identity fields and that metadata.
 def _slim_tool_payload(update: dict) -> dict:
-    return {k: v for k, v in update.items() if k not in ('rawOutput', 'content')}
+    slim = {k: v for k, v in update.items() if k not in ('rawOutput', 'content')}
+    metadata = (update.get('rawOutput') or {}).get('metadata') if isinstance(update.get('rawOutput'), dict) else None
+    if metadata is not None:
+        slim['rawOutput'] = {'metadata': metadata}
+    return slim
 
 
 def _cap_tool_result(result, limit: int = 262144):
@@ -111,7 +118,7 @@ async def elicit(output, params, request):
     return {'action': 'accept', 'content': content}
 
 
-async def run(transport, output, prompt, images, options, *, auth_method=None):
+async def run(transport, output, prompt, images, options, *, auth_method=None, gate=None):
     session_id = None
     streaming = False
     tools = {}
@@ -126,7 +133,14 @@ async def run(transport, output, prompt, images, options, *, auth_method=None):
             return
         if 'id' in message and method:
             if method == 'session/request_permission':
-                resolution = await output.approve('agent_tool', params.get('toolCall') or {}, message)
+                # OpenSHA patch: the raw toolCall (and the whole JSON-RPC message) can carry the
+                # tool's megabyte payload; the card needs the input only, like the tool items.
+                tool_call = params.get('toolCall') or {}
+                resolution = await output.approve(
+                    'agent_tool',
+                    tool_call.get('rawInput') or {},
+                    _slim_tool_payload(tool_call) or None,
+                )
                 accepted = resolution['action'] == 'approve' and not resolution.get('timed_out')
                 kind = 'allow_once' if accepted else 'reject_once'
                 choice = next((o for o in params.get('options', []) if o.get('kind') == kind), None)
@@ -267,17 +281,39 @@ async def run(transport, output, prompt, images, options, *, auth_method=None):
             prefix, data = image.split(',', 1)
             content.append({'type': 'image', 'mimeType': prefix[5:].split(';')[0], 'data': data})
         streaming = True
-        result = await client.request('session/prompt', {'sessionId': session_id, 'prompt': content}, timeout=None)
-        if result.get('usage'):
-            usage = result['usage']
-            output.usage = {
-                'input_tokens': usage.get('inputTokens', 0),
-                'output_tokens': usage.get('outputTokens', 0),
-                'total_tokens': usage.get('totalTokens', 0),
-            }
+        # OpenSHA goal gate (LK, 2026-12-30): after each turn, the gate runs the approved verification
+        # command and, while it fails within the round/no-progress limits, continues the SAME session
+        # with a continuation prompt. Everything streams into the same reply, so each round is visible
+        # in the steps line, and the run only ends when the gate says so.
+        while True:
+            result = await client.request('session/prompt', {'sessionId': session_id, 'prompt': content}, timeout=None)
+            if result.get('usage'):
+                usage = result['usage']
+                output.usage = {
+                    'input_tokens': usage.get('inputTokens', 0),
+                    'output_tokens': usage.get('outputTokens', 0),
+                    'total_tokens': usage.get('totalTokens', 0),
+                }
+            gate = options.get('gate') or gate
+            if gate is None:
+                break
+            next_text = None
+            try:
+                next_text = await gate.next_round()
+            except Exception:
+                # The controller handles and records its own failures; ending the run is fail-closed.
+                next_text = None
+            if not next_text:
+                break
+            content = [{'type': 'text', 'text': next_text, 'annotations': {'audience': ['assistant']}}]
         if result.get('stopReason') == 'cancelled':
             raise ValueError('Agent cancelled the turn')
     except asyncio.CancelledError:
+        gate = options.get('gate')
+        if gate is not None:
+            # The user's Stop wins: disarm the gate, then unwind the turn.
+            with contextlib.suppress(Exception):
+                await gate.stop()
         if session_id:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(

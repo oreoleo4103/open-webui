@@ -996,16 +996,27 @@ class ChatTable:
         touch: bool = True,
     ) -> ChatModel | None:
         try:
-            async with get_async_db_context(db) as session:
-                chat_item = await session.get(Chat, id)
+            # OpenSHA patch: with an outer session the caller owns the transaction; alone, start
+            # IMMEDIATE — a read-then-write deferred transaction fails at once with SQLITE_BUSY
+            # (WAL snapshot) when another writer commits in between, ignoring busy_timeout.
+            if db is not None:
+                async with get_async_db_context(db) as session:
+                    chat_item = await session.get(Chat, id)
+                    if chat_item is None:
+                        return None
+
+                    chat_item.variables = variables if isinstance(variables, dict) else {}
+                    if touch:
+                        chat_item.updated_at = int(time.time())
+
+                    await session.commit()
+                    return ChatModel.model_validate(chat_item)
+            async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
                     return None
-
                 chat_item.variables = variables if isinstance(variables, dict) else {}
                 if touch:
                     chat_item.updated_at = int(time.time())
-
-                await session.commit()
                 return ChatModel.model_validate(chat_item)
         except Exception:
             return None
@@ -1014,17 +1025,29 @@ class ChatTable:
         self, id: str, user_id: str, db: AsyncSession | None = None
     ) -> tuple[int, bool] | None:
         try:
-            async with get_async_db_context(db) as session:
-                row = (
-                    await session.execute(select(Chat.updated_at, Chat.last_read_at).filter_by(id=id, user_id=user_id))
-                ).one_or_none()
-                if row is None:
-                    return None
+            # OpenSHA patch: read-then-write under BEGIN IMMEDIATE when no outer session is given,
+            # so the mark-read write waits for the write lock instead of failing on a WAL snapshot.
+            if db is not None:
+                async with get_async_db_context(db) as session:
+                    row = (
+                        await session.execute(
+                            select(Chat.updated_at, Chat.last_read_at).filter_by(id=id, user_id=user_id)
+                        )
+                    ).one_or_none()
+                    if row is None:
+                        return None
 
+                    last_read_at = int(time.time())
+                    was_unread = row.last_read_at is None or row.updated_at > row.last_read_at
+                    await session.execute(update(Chat).filter_by(id=id).values(last_read_at=last_read_at))
+                    await session.commit()
+                    return last_read_at, was_unread
+            async with self._chat_transaction(id) as (session, chat_item):
+                if chat_item is None or chat_item.user_id != user_id:
+                    return None
                 last_read_at = int(time.time())
-                was_unread = row.last_read_at is None or row.updated_at > row.last_read_at
-                await session.execute(update(Chat).filter_by(id=id).values(last_read_at=last_read_at))
-                await session.commit()
+                was_unread = chat_item.last_read_at is None or chat_item.updated_at > chat_item.last_read_at
+                chat_item.last_read_at = last_read_at
                 return last_read_at, was_unread
         except Exception:
             return None
@@ -1259,6 +1282,55 @@ class ChatTable:
     async def get_message_by_id_and_message_id(self, id: str, message_id: str) -> dict | None:
         messages_map = await ChatMessages.get_messages_map_by_message_ids(id, [message_id])
         return messages_map.get(message_id)
+
+    async def requeue_cancelled_turn(self, chat_id: str, user_message_id: str, placeholder_id: str) -> bool:
+        """OpenSHA patch: a turn stopped before the agent produced anything left the user's message stranded
+        under a silent empty reply (LK, 2026-12-29: the messages "looked lost"). Drop the empty placeholder and
+        put the user's message back into the pending queue, so the next idle pass (process_pending_internal_
+        messages) runs it again. Returns False when the branch has moved on and the queue must not be touched."""
+        now = int(time.time())
+        async with self._chat_transaction(chat_id) as (session, chat):
+            if chat is None:
+                return False
+            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
+            user_message = messages.get(user_message_id)
+            placeholder = messages.get(placeholder_id)
+            if not user_message or user_message.get('role') != 'user':
+                return False
+            if (user_message.get('meta') or {}).get('status') == 'pending':
+                return False  # already queued
+            if any(message.get('parentId') == placeholder_id for message in messages.values()):
+                return False  # the reply has follow-ups queued or branched under it; leave the branch alone
+            parent_id = (placeholder or {}).get('parentId') or user_message.get('parentId')
+            parent = messages.get(parent_id)
+            if not parent:
+                return False
+            # The message takes the placeholder's seat in its parent's children.
+            parent['childrenIds'] = [
+                *(
+                    child_id
+                    for child_id in parent.get('childrenIds', [])
+                    if child_id not in (placeholder_id, user_message_id)
+                ),
+                user_message_id,
+            ]
+            user_message['parentId'] = parent_id
+            user_message['childrenIds'] = [
+                child_id for child_id in user_message.get('childrenIds', []) if child_id != placeholder_id
+            ]
+            user_message['meta'] = {**(user_message.get('meta') or {}), 'status': 'pending'}
+            if chat.current_message_id == placeholder_id:
+                chat.current_message_id = user_message_id
+            chat.updated_at = now
+            if placeholder is not None:
+                await ChatMessages.delete_message_ids_by_chat_id(chat_id, [placeholder_id], db=session)
+            await ChatMessages.upsert_message(
+                parent_id, chat_id, parent.get('user_id') or chat.user_id, parent, db=session
+            )
+            await ChatMessages.upsert_message(
+                user_message_id, chat_id, user_message.get('user_id') or chat.user_id, user_message, db=session
+            )
+            return True
 
     async def get_message_metadata(
         self,

@@ -974,6 +974,11 @@ async def get_models(
     cache = getattr(request.app.state, 'OPENSHA_MODEL_RESPONSE_CACHE', None)
     if refresh and cache is not None:
         cache.clear()
+    if refresh:
+        # OpenSHA patch: the agent catalog cache must follow the model refresh.
+        from open_webui.utils.agents.discovery import clear_discovery_cache
+
+        clear_discovery_cache()
     cache_key = (user.id, light)
     cacheable = not WEBUI_AUTH and not refresh and not any((machine_id, terminal_id, chat_id, cwd))
     if cacheable and cache:
@@ -1669,8 +1674,18 @@ async def chat_completion(
 
                     user_message = metadata.get('user_message') or {}
                     assistant_message_id = metadata.get('assistant_message_id')
+                    # OpenSHA patch (LK, 2026-12-29): a send for an agent chat while that chat's
+                    # agent turn is still running queued client-side only when the sending device
+                    # knew about the run — a turn started elsewhere (another device, automation,
+                    # auto-resume) or one still unwinding after a Stop wasn't queued and died
+                    # against Open Terminal with 409 "Another agent turn is running in this
+                    # conversation". The backend is the source of truth: an agent send while a run
+                    # is active queues in every case, as if the user had queued on purpose.
+                    agent_run_active = bool(model.get('agent')) and await has_active_runs(
+                        request.app.state.redis, chat_id
+                    )
                     if (
-                        queue
+                        (queue or agent_run_active)
                         and parent_id
                         and not (
                             assistant_message_id or metadata.get('regeneration_message_id') or metadata['internal']
@@ -1865,18 +1880,47 @@ async def chat_completion(
                 try:
 
                     async def emit_cancel_event():
+                        requeued = False
                         if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('message_id'):
                             async with Chats.edit_message_output(
                                 metadata['chat_id'], metadata['message_id']
                             ) as message:
                                 if message is not None:
-                                    response_meta = dict(message.get('meta') or {})
-                                    response_meta.setdefault('response_ended_at', time.time())
-                                    message['meta'] = response_meta
-                                    message['done'] = True
+                                    # OpenSHA patch (LK, 2026-12-29): a Stop during the silent pre-agent
+                                    # window left the user's message stranded under an empty reply with no
+                                    # error, so it looked lost. A turn the agent never started is marked
+                                    # with an error and re-queued — the idle pass after this turn runs it
+                                    # again — instead of being recorded as a silent empty reply.
+                                    empty = not (message.get('content') or '').strip() and not message.get('output')
+                                    if empty and metadata.get('machine_id') and metadata.get('user_message_id'):
+                                        message['done'] = True
+                                        message['error'] = {
+                                            'content': 'The turn was stopped before the agent started; the message runs again.'
+                                        }
+                                        requeued = True
+                                    else:
+                                        response_meta = dict(message.get('meta') or {})
+                                        response_meta.setdefault('response_ended_at', time.time())
+                                        message['meta'] = response_meta
+                                        message['done'] = True
+                            if requeued:
+                                try:
+                                    requeued = await Chats.requeue_cancelled_turn(
+                                        metadata['chat_id'],
+                                        metadata['user_message_id'],
+                                        metadata['message_id'],
+                                    )
+                                except Exception:
+                                    log.exception('Failed to re-queue a stopped agent message for chat %s', metadata.get('chat_id'))
+                                    requeued = False
                         event_emitter = await get_event_emitter(metadata)
                         if event_emitter:
-                            await event_emitter({'type': 'chat:runs:cancel'})
+                            await event_emitter(
+                                {
+                                    'type': 'chat:runs:cancel',
+                                    **({'data': {'requeued': True}} if requeued else {}),
+                                }
+                            )
 
                     await asyncio.shield(emit_cancel_event())
                 except Exception:
