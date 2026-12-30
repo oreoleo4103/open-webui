@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import collections.abc
 import difflib
 import hashlib
@@ -17,8 +18,15 @@ from typing import Callable, Optional, Sequence, Union
 import aiohttp
 import mimeparse
 from fastapi import HTTPException
-from open_webui.env import CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE
+from open_webui.env import (
+    AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT,
+    AIOHTTP_CLIENT_STREAM_MIN_BYTES,
+    AIOHTTP_CLIENT_STREAM_RATE_CONSECUTIVE,
+    AIOHTTP_CLIENT_STREAM_RATE_WINDOW,
+    CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE,
+)
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.stream_watchdog import StreamStalled, stream_watchdog
 from open_webui.utils.tool_calling import prepare_tool_call
 
 log = logging.getLogger(__name__)
@@ -1446,31 +1454,58 @@ def stream_chunks_handler(stream: aiohttp.StreamReader):
         buffer = bytearray()  # bytearray, not bytes: `+=` on bytes reallocates, quadratic on long lines
         dropping_line_tail = False
 
-        async for data, _ in stream.iter_chunks():
-            if not data:
-                continue
+        def stall_event(kind: str, detail: str) -> bytes:
+            # OpenAI-style mid-stream error frame. Clients (opencode's AI SDK, the app) parse it as
+            # an error and their retry machinery resends the request (verified against opencode
+            # 1.19.6: this shape logs `stream error` and retries even when [DONE] follows).
+            log.warning('Aborting stalled provider stream, %s: %s', kind, detail)
+            payload = {
+                'error': {
+                    'message': f'upstream stream stalled ({kind}): {detail}',
+                    'type': 'server_error',
+                    'code': 'stream_watchdog_abort',
+                }
+            }
+            return f'data: {JSONCodec.dumps(payload)}\n\n'.encode()
 
-            buffer += data
+        try:
+            async for data, _ in stream_watchdog(
+                stream.iter_chunks(),
+                window=AIOHTTP_CLIENT_STREAM_RATE_WINDOW,
+                min_bytes=AIOHTTP_CLIENT_STREAM_MIN_BYTES,
+                consecutive=AIOHTTP_CLIENT_STREAM_RATE_CONSECUTIVE,
+            ):
+                if not data:
+                    continue
 
-            # Only split once a line completed: splitting every chunk re-copies the buffer, quadratic
-            if b'\n' in data:
-                *lines, rest = bytes(buffer).split(b'\n')
-                buffer = bytearray(rest)
+                buffer += data
 
-                for line in lines:
-                    if dropping_line_tail:
-                        dropping_line_tail = False
-                    elif len(line) > max_buffer_size:
-                        log.info('Dropped line over max buffer size: %s bytes', len(line))
-                    else:
-                        yield line + b'\n'
+                # Only split once a line completed: splitting every chunk re-copies the buffer, quadratic
+                if b'\n' in data:
+                    *lines, rest = bytes(buffer).split(b'\n')
+                    buffer = bytearray(rest)
 
-            # Oversized line still arriving: drop it instead of buffering the rest
-            if len(buffer) > max_buffer_size:
-                if not dropping_line_tail:
-                    log.info('Dropping line over max buffer size, buffered so far: %s bytes', len(buffer))
-                dropping_line_tail = True
-                buffer.clear()
+                    for line in lines:
+                        if dropping_line_tail:
+                            dropping_line_tail = False
+                        elif len(line) > max_buffer_size:
+                            log.info('Dropped line over max buffer size: %s bytes', len(line))
+                        else:
+                            yield line + b'\n'
+
+                # Oversized line still arriving: drop it instead of buffering the rest
+                if len(buffer) > max_buffer_size:
+                    if not dropping_line_tail:
+                        log.info('Dropping line over max buffer size, buffered so far: %s bytes', len(buffer))
+                    dropping_line_tail = True
+                    buffer.clear()
+        except asyncio.TimeoutError:
+            # aiohttp sock_read (AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT): no bytes at all.
+            yield stall_event('idle', f'no bytes for {AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT}s')
+            raise
+        except StreamStalled as e:
+            yield stall_event(e.kind, e.detail)
+            raise
 
         if buffer and not dropping_line_tail:
             yield bytes(buffer)

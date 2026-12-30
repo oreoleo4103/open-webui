@@ -627,6 +627,23 @@ if AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT is not None and AIOHTTP_CLIENT_STREAM_IDLE
     AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT = None
 
 
+# OpenSHA stall watchdog, rate rule: abort a streaming request when too few bytes arrive
+# per window, consecutive windows in a row. Complements the idle cap above, which only
+# sees complete silence — a provider trickling a token every few seconds passes an idle
+# cap while wasting hours. 0 disables the rate rule (default), keeping stock behaviour.
+def _stream_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, '')
+    try:
+        return int(raw) if raw else default
+    except (ValueError, TypeError):
+        return default
+
+
+AIOHTTP_CLIENT_STREAM_MIN_BYTES = _stream_env_int('AIOHTTP_CLIENT_STREAM_MIN_BYTES', 0)
+AIOHTTP_CLIENT_STREAM_RATE_WINDOW = _stream_env_int('AIOHTTP_CLIENT_STREAM_RATE_WINDOW', 60)
+AIOHTTP_CLIENT_STREAM_RATE_CONSECUTIVE = _stream_env_int('AIOHTTP_CLIENT_STREAM_RATE_CONSECUTIVE', 2)
+
+
 # SSL verification for general outbound requests (OpenAI, OAuth, etc.).
 # Accepts "True", "False", or a path to a CA bundle file.
 # When "True", falls back to AIOHTTP_CLIENT_SSL_CERT_FILE if set.
