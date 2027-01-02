@@ -10,7 +10,7 @@ import platform
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from uuid import uuid4
 
 import aiohttp
@@ -562,6 +562,21 @@ async def lifespan(app: FastAPI):
     yield
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
+
+    # OpenSHA patch (LK, 2026-12-30): a restart used to orphan active agent turns — the run died with
+    # the process while the chat kept showing the reply as running until a new message arrived. Cancel
+    # every active run here, while the database is still open: each run's own cancellation handler then
+    # marks its turn done (requeueing a turn the agent never started) and emits chat:runs:cancel.
+    from open_webui.runs import runs as active_runs
+
+    if active_runs:
+        log.info('Shutdown: cancelling %d active run(s)', len(active_runs))
+        tasks = list(active_runs.values())
+        for task in tasks:
+            task.cancel()
+        with suppress(Exception):
+            await asyncio.wait(tasks, timeout=5.0)
+
     await app_connections.close()
 
     # Shutdown: clean up shared resources
